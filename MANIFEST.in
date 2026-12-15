@@ -1,3 +1,4 @@
-# README.md is the long_description and embeds assets/exaone_logo.png, which lives
-# outside src/ and so is not picked up by the default sdist rules.
+include LICENSE Notice.md
 include assets/*.png
+include figures/*.svg
+recursive-include tests *.py

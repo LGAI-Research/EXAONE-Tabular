@@ -1,32 +1,36 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "exaonetabular"
-dynamic = ["version"]  # single-sourced from exaonetabular.__version__
-description = "EXAONE Tabular: in-context learning inference for tabular classification and regression."
-# The GitHub README, not the Hugging Face card (HF_README.md): PyPI renders YAML
-# front matter as literal text. The two are maintained separately.
+dynamic = ["version"]
+description = "EXAONE Tabular inference for tabular classification and regression."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { file = "LICENSE" }
-urls = { Homepage = "https://github.com/LGAI-Research/EXAONE-Tabular", Repository = "https://github.com/LGAI-Research/EXAONE-Tabular" }
+license-files = ["LICENSE", "Notice.md"]
 dependencies = [
-  # Floors are the versions this release was validated against; caps are the next
-  # major. Exact pins made the package uninstallable next to any peer needing a
-  # newer numpy/scikit-learn, which is most of the scientific stack.
-  # pandas and xarray are deliberately absent: the package never imports them --
-  # only the (unshipped) eval harness does.
-  "numpy>=2.3.5,<3",
-  "scikit-learn>=1.7.2,<2",
-  "torch>=2.6,<3",
-  "safetensors>=0.4.0",
-  "huggingface_hub>=0.24",
+    "numpy>=1.26,<3",
+    "pandas>=2",
+    "psutil",
+    "scikit-learn>=1.7.2,<2",
+    "torch>=2.6,<3",
+    "safetensors>=0.4.0",
+    "huggingface_hub>=0.24",
 ]
+
+[project.urls]
+Homepage = "https://github.com/LGAI-Research/EXAONE-Tabular"
+Repository = "https://github.com/LGAI-Research/EXAONE-Tabular"
+
+[project.optional-dependencies]
+autogluon = ["autogluon.tabular"]
+kernels = ["triton"]
+test = ["pytest"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["exaonetabular", "exaonetabular.*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "exaonetabular.__version__" }
@@ -39,6 +43,4 @@ torch-backend = "auto"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# src layout: without this a fresh clone cannot import the package under test, so
-# `pytest` fails at collection until someone thinks to `pip install -e .` first.
 pythonpath = ["src"]

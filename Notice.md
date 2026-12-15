@@ -4,6 +4,15 @@ Copyright (c) 2026 the LG AI Research. All rights reserved.
 
 This product from LG AI Research contains the open source software described below. Please refer to the indicated open source licenses included below this notice for the terms and conditions of their use. Only the rights and licenses expressly described in these licenses are granted by LG AI Research; all other rights, including patents, trademarks, and other intellectual property, are expressly reserved.
 
+EXAONETabular v1.5 runtime dependencies
+
+PyTorch, pandas, psutil and scikit-learn use the BSD 3-Clause license.
+NumPy includes BSD, 0BSD, MIT, Zlib and CC0 components. Safetensors and Hugging Face Hub use the
+Apache License 2.0. Optional Triton uses the MIT License. The separately
+installed distributions include their copyright and component notices.
+The optional AutoGluon integration uses the installed autogluon.tabular
+distribution, whose license and notices accompany that distribution.
+
 =======================================================================================
 
 embedded-tz MIT License
@@ -510,7 +519,7 @@ Apache License 2.0
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
-   
+
 =======================================================================================
 MIT License
 
@@ -620,7 +629,7 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 
  THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- 
+
 =======================================================================================
 Python Software Foundation License 2.0
 
