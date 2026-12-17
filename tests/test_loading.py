@@ -27,7 +27,7 @@ def load(monkeypatch, tmp_path):
     monkeypatch.setattr(loading, "device_budget", calls.budget)
     monkeypatch.setattr(loading, "guarded_bundle", calls.build)
     monkeypatch.setattr(_estimator, "Predictor", calls.predictor)
-    monkeypatch.setattr(_estimator, "PairPredictor", calls.predictor)
+    monkeypatch.setattr(_estimator, "EnsemblePredictor", calls.predictor)
     monkeypatch.delenv("EXAONETABULAR_CLASSIFIER_WEIGHTS", raising=False)
     monkeypatch.delenv("EXAONETABULAR_REGRESSOR_WEIGHTS", raising=False)
     return path, calls

@@ -33,7 +33,7 @@ def test_regression_target_rejects_nonreal_or_nonfinite_values(value):
         real_targets(np.array([value]))
 
 
-def test_regression_readout_sorts_and_trims_members_at_each_quantile():
+def test_regression_readout_averages_all_members_without_trimming():
     rng = np.random.default_rng(7)
     scores = rng.standard_normal((8, 150, QUANTILES)).astype(np.float32)
     # Asymmetric outliers make the answer sensitive to the aggregation order.
@@ -41,12 +41,12 @@ def test_regression_readout_sorts_and_trims_members_at_each_quantile():
     scores[1, :, QUANTILES // 2 :] -= 50
     transforms = [TargetTransform(12.5, 3.0, (-1) ** i) for i in range(len(scores))]
     aligned = np.stack([
-        np.sort(transform.center + transform.sign * transform.scale * values.astype(np.float64), axis=-1)
+        transform.center + transform.sign * transform.scale * values.astype(np.float64)
         for transform, values in zip(transforms, scores, strict=True)
     ])
-    expected = np.sort(aligned, axis=0)[1:-1].mean(axis=(0, 2))
+    expected = aligned.mean(axis=2).mean(axis=0)
     actual = assemble_regression(torch.from_numpy(scores), transforms)
-    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(actual, expected)
     assert actual.shape == (150,)
 
     scores[7, -1, -1] = np.nan

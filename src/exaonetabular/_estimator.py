@@ -12,11 +12,11 @@ from sklearn.exceptions import NotFittedError
 from sklearn.utils import Tags
 
 from ._inference import loading
-from ._inference.data.pipeline import ROBUST
+from ._inference.data.pipeline import COLUMN_CAP, ROBUST
 from ._inference.data.table import infer_categorical
 from ._inference.device import resolve_device
-from ._inference.pair import PairPredictor
-from ._inference.predictor import DEFAULT_MEMBERS, Predictor, PredictorConfig
+from ._inference.ensemble import EnsemblePredictor, validate_groups
+from ._inference.predictor import DEFAULT_GROUPS, DEFAULT_MEMBERS, Predictor, PredictorConfig
 
 _Preset = Literal["base", "fast"]
 _Features = pd.DataFrame | dict[Any, Any] | ArrayLike
@@ -45,25 +45,26 @@ class _Estimator(BaseEstimator):
     _task: str
     _strict_warmup = False
     _load_network = staticmethod(loading.load_network)
-    _predictor: Predictor | PairPredictor | None = None
+    _predictor: Predictor | EnsemblePredictor | None = None
 
     def __init__(
         self,
         *,
-        preset: _Preset | None = "base",
+        preset: _Preset = "base",
         device: torch.device | str = "cuda",
         weights: str | Path | None = None,
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         filename: str | None = None,
         ensemble_count: int | None = None,
+        n_groups: int = DEFAULT_GROUPS,
         seed: int | None = 0,
         max_vram_bytes: int | None = None,
         expected_digest: str | None = None,
         keep_context: bool = True,
-        adaptive_ensemble: bool | None = None,
+        adaptive_ensemble: bool = False,
         warmup: bool = True,
-        column_cap: int | None = None,
+        column_cap: int | None = COLUMN_CAP,
     ) -> None:
         """Store parameters for cloning. The first fit loads the weights on the chosen GPU."""
         self.preset = preset
@@ -73,6 +74,7 @@ class _Estimator(BaseEstimator):
         self.cache_dir = cache_dir
         self.filename = filename
         self.ensemble_count = ensemble_count
+        self.n_groups = n_groups
         self.seed = seed
         self.max_vram_bytes = max_vram_bytes
         self.expected_digest = expected_digest
@@ -86,21 +88,20 @@ class _Estimator(BaseEstimator):
         cls,
         weights: str | Path | None = None,
         *,
-        preset: _Preset | None = None,
+        preset: _Preset = "base",
         device: torch.device | str = "cuda",
         revision: str | None = None,
         cache_dir: str | Path | None = None,
         filename: str | None = None,
         ensemble_count: int | None = None,
+        n_groups: int = DEFAULT_GROUPS,
         seed: int | None = 0,
         max_vram_bytes: int | None = None,
         expected_digest: str | None = None,
         keep_context: bool = True,
-        adaptive_ensemble: bool | None = None,
+        adaptive_ensemble: bool = False,
         warmup: bool = True,
-        column_cap: int | None = None,
-        regression_pair: bool = False,
-        classification_pair: bool = False,
+        column_cap: int | None = COLUMN_CAP,
     ) -> Self:
         """Load weights immediately on a CUDA device, ready for a subsequent fit.
 
@@ -109,32 +110,15 @@ class _Estimator(BaseEstimator):
         Set ``warmup=False`` to skip Triton warm-up during loading.
         A seed of ``None`` selects the default seed of zero.
 
-        Base pairs two groups with up to 32 members in total. Fast uses one
-        fixed Robust member. For compatibility, specifying only an explicit
-        ``ensemble_count`` selects a single group. Use ``preset="base"`` with
-        that count for paired inference. Counts for paired classification must
-        be multiples of four, and counts for paired regression must be even.
+        Base defaults to 32 members in two equal groups. Each group uses
+        Power, Identity and Robust transforms in a 1:1:2 ratio, so
+        ``ensemble_count`` must be a multiple of ``4 * n_groups``.
+        Fast always uses one Robust member in a single group.
 
         With ``adaptive_ensemble`` and ``keep_context`` enabled, the count is
         an upper bound. Otherwise it is exact. The column cap applies after
         preprocessing.
         """
-        if type(regression_pair) is not bool or (regression_pair and cls._task != "regression"):
-            raise ValueError("regression_pair requires a regression estimator")
-        if type(classification_pair) is not bool or (
-            classification_pair and cls._task != "classification"
-        ):
-            raise ValueError("classification_pair requires a classification estimator")
-        if regression_pair or classification_pair:
-            if preset == "fast":
-                raise ValueError("The Fast preset does not support pairing")
-            if preset is None:
-                preset = "base"
-                if ensemble_count is None:
-                    ensemble_count = DEFAULT_MEMBERS
-        elif preset is None and ensemble_count is None:
-            preset = "base"
-
         model = cls(
             preset=preset,
             device=device,
@@ -143,6 +127,7 @@ class _Estimator(BaseEstimator):
             cache_dir=cache_dir,
             filename=filename,
             ensemble_count=ensemble_count,
+            n_groups=n_groups,
             seed=seed,
             max_vram_bytes=max_vram_bytes,
             expected_digest=expected_digest,
@@ -155,15 +140,15 @@ class _Estimator(BaseEstimator):
         return model
 
     @classmethod
-    def _from_predictor(cls, predictor: Predictor | PairPredictor) -> Self:
+    def _from_predictor(cls, predictor: Predictor | EnsemblePredictor) -> Self:
         """Wrap an existing predictor without making its state a parameter of a clone."""
         model = cls()
         model._predictor = predictor
         return model
 
-    def _configuration(self) -> tuple[PredictorConfig, bool]:
+    def _configuration(self) -> PredictorConfig:
         """Resolve the ensemble layout and validate parameters before accessing weights."""
-        if self.preset not in ("base", "fast", None):
+        if self.preset not in ("base", "fast"):
             raise ValueError("preset must be 'base' or 'fast'")
         if type(self.warmup) is not bool:
             raise ValueError("warmup must be a bool")
@@ -176,37 +161,29 @@ class _Estimator(BaseEstimator):
 
         fast = self.preset == "fast"
         count = self.ensemble_count
-        # An explicit count without a preset is the legacy single-group configuration.
-        paired = self.preset == "base" or (self.preset is None and count is None)
         if count is None:
-            count = 1 if fast else 32
-        adaptive = self.adaptive_ensemble
+            count = 1 if fast else DEFAULT_MEMBERS
         config = PredictorConfig(
             seed=0 if self.seed is None else self.seed,
             members=count,
             max_vram_bytes=self.max_vram_bytes,
             keep_context=self.keep_context,
-            adaptive_ensemble=not fast if adaptive is None else adaptive,
+            adaptive_ensemble=self.adaptive_ensemble,
             column_cap=self.column_cap,
             options=(ROBUST,) if fast else None,
         )
+        validate_groups(config.members, self.n_groups, fast=fast)
         if fast and (config.members != 1 or config.adaptive_ensemble):
             raise ValueError("The Fast preset requires one fixed member")
-        if paired:
-            divisor = 4 if self._task == "classification" else 2
-            if config.members % divisor:
-                raise ValueError(
-                    f"Paired {self._task} requires ensemble_count to be a multiple of {divisor}"
-                )
-        return config, paired
+        return config
 
-    def _load_predictor(self) -> Predictor | PairPredictor:
+    def _load_predictor(self) -> Predictor | EnsemblePredictor:
         """Load one weight bundle shared by all members of this estimator."""
-        config, paired = self._configuration()
+        config = self._configuration()
         path, warmup_on_load = loading.prepare_checkpoint(
             self.weights,
             task=self._task,
-            preset=self.preset or "base",
+            preset=self.preset,
             filename=self.filename,
             revision=self.revision,
             cache_dir=self.cache_dir,
@@ -226,8 +203,9 @@ class _Estimator(BaseEstimator):
             warmup=warmup_on_load,
             strict=self._strict_warmup,
         )
-        predictor = PairPredictor if paired else Predictor
-        return predictor(bundle, target, config)
+        if self.preset == "fast":
+            return Predictor(bundle, target, config)
+        return EnsemblePredictor(bundle, target, config, n_groups=self.n_groups)
 
     def set_params(self, **params: Any) -> Self:
         """Discard loaded weights and the fitted context when parameters change."""
@@ -284,7 +262,7 @@ class _Estimator(BaseEstimator):
         self._predictor.fit(frame, labels, flags)
         return self
 
-    def _fitted_predictor(self) -> Predictor | PairPredictor:
+    def _fitted_predictor(self) -> Predictor | EnsemblePredictor:
         if self._predictor is None or not self._predictor.is_fitted:
             raise NotFittedError(f"Call fit on {type(self).__name__} before prediction.")
         return self._predictor
@@ -294,7 +272,7 @@ class _Estimator(BaseEstimator):
         """Number of input columns supplied to fit before preprocessing."""
         return self._fitted_predictor()._require_fitted().columns
 
-    def _query(self, features: _Features) -> tuple[pd.DataFrame, Predictor | PairPredictor]:
+    def _query(self, features: _Features) -> tuple[pd.DataFrame, Predictor | EnsemblePredictor]:
         predictor = self._fitted_predictor()
         frame = _feature_frame(features)
         if frame.shape[1] != predictor._require_fitted().columns:

@@ -27,8 +27,10 @@ from exaonetabular._inference import timing
 from exaonetabular._inference.checkpoint import InfoRecord, WeightBundle, load_host_weights
 from exaonetabular._inference.data.table import infer_categorical
 from exaonetabular._inference.device import resolve_device
+from exaonetabular._inference.ensemble import EnsemblePredictor, validate_groups
+from exaonetabular._inference.predictor import DEFAULT_GROUPS as _DEFAULT_GROUPS
 from exaonetabular._inference.predictor import DEFAULT_MEMBERS as _DEFAULT_MEMBERS
-from exaonetabular._inference.predictor import Predictor, PredictorConfig
+from exaonetabular._inference.predictor import PredictorConfig
 
 __all__ = [
     "HP",
@@ -60,8 +62,9 @@ class HP:
     CHECKPOINT_PATH = "checkpoint_path"
     #: required key: expected checkpoint digest (lower-case hex SHA-256) or ``None``
     CHECKPOINT_SHA256 = "checkpoint_sha256"
-    #: optional, default 16: member count or adaptive upper bound
+    #: optional, default 32: member count or adaptive upper bound
     MEMBERS = "n_members"
+    GROUPS = "n_groups"
     #: with context caching, choose the largest ensemble that fits the host budget
     ADAPTIVE_ENSEMBLE = "adaptive_ensemble"
     #: optional, default ``"large"``: model size label
@@ -78,6 +81,7 @@ class HP:
     EVENT_LOG = "event_log"
 
     DEFAULT_MEMBERS = _DEFAULT_MEMBERS
+    DEFAULT_GROUPS = _DEFAULT_GROUPS
     DEFAULT_MODEL_SIZE = "large"
 
 
@@ -295,7 +299,8 @@ class EXAONETabularModel(AbstractTorchModel):
 
     def _set_default_params(self) -> None:
         self._set_default_param_value(HP.MEMBERS, HP.DEFAULT_MEMBERS)
-        self._set_default_param_value(HP.ADAPTIVE_ENSEMBLE, True)
+        self._set_default_param_value(HP.GROUPS, HP.DEFAULT_GROUPS)
+        self._set_default_param_value(HP.ADAPTIVE_ENSEMBLE, False)
         self._set_default_param_value(HP.MODEL_SIZE, HP.DEFAULT_MODEL_SIZE)
 
     @classmethod
@@ -437,7 +442,8 @@ class EXAONETabularModel(AbstractTorchModel):
         if HP.CHECKPOINT_SHA256 not in params:
             raise KeyError(HP.CHECKPOINT_SHA256)
         digest = params[HP.CHECKPOINT_SHA256]
-        members = int(params.get(HP.MEMBERS, HP.DEFAULT_MEMBERS))
+        members = params.get(HP.MEMBERS, HP.DEFAULT_MEMBERS)
+        n_groups = params.get(HP.GROUPS, HP.DEFAULT_GROUPS)
 
         size = params.get(HP.MODEL_SIZE, HP.DEFAULT_MODEL_SIZE)
         high = params.get(HP.HIGH_PRECISION, False)
@@ -447,10 +453,11 @@ class EXAONETabularModel(AbstractTorchModel):
         config = PredictorConfig(
             seed=self._model_seed(),
             members=members,
-            adaptive_ensemble=params.get(HP.ADAPTIVE_ENSEMBLE, True),
+            adaptive_ensemble=params.get(HP.ADAPTIVE_ENSEMBLE, False),
             keep_context=keep,
             high_precision=high,
         )
+        validate_groups(config.members, n_groups)
         device = self._torch_device()
         key = (os.path.realpath(path), digest, size, device, high, attestation)
 
@@ -471,12 +478,12 @@ class EXAONETabularModel(AbstractTorchModel):
                             task="classification",
                             attestation=attestation,
                         )
-                        predictor = Predictor(host.weights, device, config)
+                        predictor = EnsemblePredictor(host.weights, device, config, n_groups=n_groups)
                         _cache[key] = _CacheEntry(predictor.bundle, host.info)
                         outcome = LoaderOutcome.BUILT
                         self._outcomes.append(outcome)
                         return predictor, outcome
-            predictor = Predictor(entry.bundle, device, config)
+            predictor = EnsemblePredictor(entry.bundle, device, config, n_groups=n_groups)
         outcome = LoaderOutcome.SHARED
         self._outcomes.append(outcome)
         return predictor, outcome

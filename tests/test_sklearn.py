@@ -81,20 +81,36 @@ def test_pipeline_and_clone(estimator, preset, checkpoint, features):
     assert model._predictor.config.seed == 9
 
 
-@pytest.mark.parametrize("count", [None, 1, 2])
-def test_clone_pretrained_preserves_source_and_layout(estimator, count, checkpoint, features):
+@pytest.mark.parametrize("count,groups", [(None, 2), (4, 1), (24, 3), (32, 8)])
+def test_clone_pretrained_preserves_source_and_layout(estimator, count, groups, checkpoint, features):
     path, loader = checkpoint
-    model = estimator.from_pretrained(path, device="cuda:0", ensemble_count=count, warmup=False)
+    model = estimator.from_pretrained(
+        path, device="cuda:0", ensemble_count=count, n_groups=groups, warmup=False
+    )
     labels = np.arange(len(features)) % 2
     expected = model.fit(features, labels).predict(features)
     fresh = clone(model)
     assert fresh.weights == path and fresh.device == "cuda:0"
+    assert fresh.get_params()["n_groups"] == groups
     assert fresh._predictor is None and not fresh.is_fitted
     loader.assert_called_once()
     np.testing.assert_array_equal(fresh.fit(features, labels).predict(features), expected)
     assert fresh._predictor is not model._predictor
     assert fresh._predictor.config.members == (32 if count is None else count)
+    assert len(fresh._predictor.groups) == groups
     assert loader.call_count == 2
+
+
+def test_changing_groups_requires_refit(estimator, checkpoint, features):
+    path, _ = checkpoint
+    labels = np.arange(len(features)) % 2
+    model = estimator(weights=path, ensemble_count=24).fit(features, labels)
+    assert len(model._predictor.groups) == 2
+    model.set_params(n_groups=3)
+    with pytest.raises(NotFittedError):
+        model.predict(features)
+    model.fit(features, labels)
+    assert [group.members for group in model._predictor.groups] == [8, 8, 8]
 
 
 @pytest.mark.parametrize("preset", ["base", "fast"])

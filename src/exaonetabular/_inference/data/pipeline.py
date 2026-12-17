@@ -31,6 +31,7 @@ __all__ = [
     "PreparedPool",
     "PreprocessingPipeline",
     "prepare_pool",
+    "validate_gather_index",
 ]
 
 COLUMN_CAP: int = 500
@@ -295,6 +296,27 @@ def _to_host(t: torch.Tensor) -> torch.Tensor:
     return dst
 
 
+def validate_gather_index(state: dict[str, Any], planes: tuple[int, ...], *, name: str) -> None:
+    """Check that each member selects the saved columns from its expected transform plane."""
+    width = _check_int("width", state.get("width"), 0)
+    kept = _check_int("width_member", state.get("width_member"), 0)
+    members = len(planes)
+    index = state.get("gather_index")
+    decisions = state.get("decisions")
+    orders = decisions.get("column_orders") if isinstance(decisions, dict) else None
+    if (
+        state.get("members") != members or state.get("options") != max(planes) + 1
+        or kept != min(width, _check_int("cap", state.get("cap"), 1))
+        or not isinstance(orders, torch.Tensor) or orders.dtype != torch.int64 or orders.shape != (members, width)
+        or not isinstance(index, torch.Tensor) or index.dtype != torch.int64 or index.shape != (members, kept)
+    ):
+        raise ValueError(f"invalid {name} gather index")
+    columns = orders[:, :kept]
+    expected = torch.tensor(planes, device=orders.device)[:, None] * width + columns
+    if not bool(((columns >= 0) & (columns < width)).all()) or not torch.equal(index, expected):
+        raise ValueError(f"invalid {name} gather index")
+
+
 def _validate_robust_plane(state: dict[str, Any]) -> None:
     """Check the compact transform before copying its host tensors to the device."""
     width = state["width"]
@@ -316,13 +338,8 @@ def _validate_robust_plane(state: dict[str, Any]) -> None:
     valid = (torch.isfinite(median) & torch.isfinite(scale) & (scale > 0)) | (median.isnan() & scale.isnan())
     if not bool(valid.all()) or not bool((torch.isfinite(lo) & torch.isfinite(hi) & (lo <= hi)).all()):
         raise ValueError("invalid single-member Robust statistics")
-    index = state.get("gather_index")
-    if (
-        not isinstance(index, torch.Tensor) or index.dtype != torch.int64
-        or index.shape != (1, state["width_member"]) or not bool(((index >= 0) & (index < width)).all())
-        or not torch.equal(index, state["decisions"]["column_orders"][:, :state["width_member"]])
-    ):
-        raise ValueError("invalid single-member Robust gather index")
+    # Fast stores its only transform in plane zero.
+    validate_gather_index(state, (0,), name="single-member Robust")
 
 
 class PreprocessingPipeline:

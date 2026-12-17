@@ -237,7 +237,7 @@ def _autocast_active(device_type: str) -> bool:
         return False
 
 
-# Size of one float64 quantile tile before sorting.
+# Limit the working set when inverting quantiles on the host.
 _REGRESSION_TILE_BYTES = 8 << 20
 
 
@@ -246,7 +246,7 @@ def _regression_tile_rows(members: int) -> int:
 
 
 def regression_assembly_workspace(rows: int, members: int) -> int:
-    """Host workspace for inversion, sorting and the finite-value check."""
+    """Host workspace for inversion, row means and finite-value checks."""
     tile_rows = min(rows, _regression_tile_rows(members))
     return tile_rows * QUANTILES * (9 * members + 8)
 
@@ -256,30 +256,23 @@ def assemble_regression(
     transforms: Sequence[TargetTransform],
     first_row: int = 0,
 ) -> np.ndarray:
-    """Return the mean quantile of the member-trimmed distribution for each row."""
+    """Invert each member in float64, then average quantiles and finally members."""
     members, rows, channels = scores.shape
     if not members or len(transforms) != members or channels != QUANTILES:
         raise ValueError(f"invalid regression score shape {tuple(scores.shape)}")
     host = scores.detach().cpu().numpy()
     result = np.empty(rows, dtype=np.float64)
-    tail = members // 5
     tile_rows = _regression_tile_rows(members)
     for start in range(0, rows, tile_rows):
         stop = min(start + tile_rows, rows)
-        # The member axis is contiguous so its quantile-wise sort is in place.
-        tile = host[:, start:stop].transpose(1, 2, 0).astype(np.float64, order="C")
-        for member, transform in enumerate(transforms):
-            values = tile[:, :, member]
+        tile = host[:, start:stop].astype(np.float64, order="C")
+        for values, transform in zip(tile, transforms, strict=True):
             transform.invert(values)
-            values.sort(axis=1)
         if not np.isfinite(tile).all():
             raise FloatingPointError(
                 f"non-finite regression quantiles in request rows [{first_row + start}, {first_row + stop})"
             )
-        if tail:
-            tile.sort(axis=2)
-        kept = tile[:, :, tail : members - tail]
-        # Scale before summing to avoid overflow when large finite quantiles agree.
-        kept /= (members - 2 * tail) * channels
-        result[start:stop] = kept.sum(axis=(1, 2))
+        with np.errstate(over="raise", invalid="raise"):
+            result[start:stop] = tile.mean(axis=2).mean(axis=0)
+        del tile
     return result

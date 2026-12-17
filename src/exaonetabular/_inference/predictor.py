@@ -41,6 +41,7 @@ from exaonetabular._inference.device import resolve_device
 from exaonetabular._inference.planning.intsearch import CLASS_CAPACITY
 
 __all__ = [
+    "DEFAULT_GROUPS",
     "DEFAULT_MEMBERS",
     "FitSummaryKey",
     "Predictor",
@@ -49,14 +50,15 @@ __all__ = [
     "guarded_bundle",
 ]
 
-DEFAULT_MEMBERS: int = 16
+DEFAULT_MEMBERS: int = 32
+DEFAULT_GROUPS: int = 2
 #: Version of the exported fitted state.
 STATE_FORMAT: int = 2
 
 _SEED_LIMIT = 2**63
 
 WidthForSeed = Callable[[int], int]
-# Context size, member width, code words, planning providers and the other seed's width lookup.
+# Context size, member width, code words, planning providers and a width lookup by group seed.
 _GroupPlan = Callable[
     [int, int, int, _plan.PlannerProviders, WidthForSeed],
     tuple[_plan.ReuseDecision, tuple[int, ...]],
@@ -95,7 +97,7 @@ class PredictorConfig:
     seed: int = 0
     #: Upper bound when adapting a kept context, otherwise the exact member count.
     members: int = DEFAULT_MEMBERS
-    adaptive_ensemble: bool = True
+    adaptive_ensemble: bool = False
     keep_context: bool = True
     high_precision: bool = False
     max_vram_bytes: int | None = None
@@ -920,7 +922,7 @@ class Predictor:
                     def width_for_seed(other_seed: int, source: pd.DataFrame = frame) -> int:
                         if pool_size == n:
                             return pool_width
-                        # A single draw identifies the pool for the other group.
+                        # A single draw identifies the pool for each remaining group.
                         pool, _ = prepare(source, select(1, other_seed).pool_rows)
                         return pool.member_width
 

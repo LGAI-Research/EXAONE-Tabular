@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields
 from dataclasses import replace as _dc_replace
 from typing import Any, NamedTuple
@@ -29,6 +29,7 @@ __all__ = [
     "decide_reuse_mode",
     "enumerate_unit_batches",
     "guard_context_fit",
+    "member_counts",
     "pass_settings_for",
     "plan_context_size",
     "plan_request",
@@ -387,6 +388,16 @@ def guard_context_fit(
         )
 
 
+def member_counts(members: int, n_groups: int, adaptive: bool) -> Iterator[int]:
+    """Yield the initial count and smaller candidates, keeping groups equally sized."""
+    yield members
+    if adaptive:
+        per_group = members // n_groups
+        while per_group > 4 and per_group * n_groups > 8:
+            per_group = 1 << ((per_group - 1).bit_length() - 1)
+            yield per_group * n_groups
+
+
 def decide_reuse_mode(
     *,
     keep_context: bool,
@@ -396,19 +407,18 @@ def decide_reuse_mode(
     code_words: int,
     providers: PlannerProviders,
     adaptive_ensemble: bool = False,
+    n_groups: int = 1,
 ) -> ReuseDecision:
-    """Try the upper bound and then smaller powers of two down to eight."""
+    """Choose one count and cache policy for all groups at fit time."""
     if not keep_context:
         return ReuseDecision(members, ReuseMode.PER_REQUEST)
     free = providers.host_free()
-    while True:
+    for members in member_counts(int(members), n_groups, adaptive_ensemble):
         payload, required = providers.host_cache(context_size, members, width, code_words)
         # Keep 20% of the available host memory free for work outside the KV cache.
         if required * 5 <= free * 4:
             return ReuseDecision(members, ReuseMode.KEPT, payload, required, free)
-        if not adaptive_ensemble or members <= 8:
-            return ReuseDecision(members, ReuseMode.PER_REQUEST, payload, required, free)
-        members = 1 << ((members - 1).bit_length() - 1)
+    return ReuseDecision(members, ReuseMode.PER_REQUEST, payload, required, free)
 
 
 def _enumerate(e: int, t: int, members: int, code_words: int) -> list[list[Unit]]:

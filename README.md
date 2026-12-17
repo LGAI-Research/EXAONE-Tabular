@@ -211,8 +211,7 @@ Both estimators default to `device="cuda"`, the current PyTorch CUDA device.
 The constructor stores your settings. The first `fit` loads the weights onto the GPU.
 Subsequent calls to `fit` reuse the weights and replace the training context.
 
-- **Base** (default) averages two groups of ensemble members. With context caching enabled,
-  it uses 32, 16 or 8 members in total, depending on available host memory.
+- **Base** (default) uses a fixed ensemble of 32 members split into two equal groups.
 - **Fast** uses one member with robust scaling. Each preset has its own classification and regression weights.
 
 The classification and regression examples below use built-in scikit-learn datasets.
@@ -244,6 +243,9 @@ clf.fit(X_train, y_train)              # no training — stores context + fits p
 proba  = clf.predict_proba(X_test)     # (n_samples, n_classes)
 labels = clf.predict(X_test)           # (n_samples,)
 ```
+
+Each group aligns the class labels, averages the member logits and applies softmax.
+The classifier averages the resulting probabilities across groups.
 
 Datasets with more than the model's class capacity are handled automatically via **ECOC**;
 tables wider than the feature limit are reduced by built-in
@@ -281,10 +283,9 @@ reg.fit(X_train, y_train)          # stores context and fitted transforms
 y_pred = reg.predict(X_test)       # (n_samples,) float64 point estimates
 ```
 
-The head predicts 999 quantiles per row. Each member's predictions are restored to the
-original target scale and sorted. For each quantile, a group of `n` members drops the lowest
-and highest `n // 5` values and averages the rest. The group prediction is the arithmetic mean
-of those quantiles. Base averages the two group predictions. Fast uses a single member.
+The head predicts 999 quantiles per row. The regressor restores each member's quantiles to
+the original target scale in `float64` and averages them to obtain a point estimate.
+It then averages the member estimates within each group and the predictions across groups.
 
 Targets use support-fitted population standardization and member-specific sign flips;
 prediction reverses both. Targets must be finite.
@@ -296,14 +297,13 @@ prediction reverses both. Targets must be finite.
 
 ### Overrides
 
-`from_pretrained` accepts optional overrides without leaving the one-call path:
+`from_pretrained` accepts the same settings as the constructor and loads the weights immediately.
 
 ```python
 clf = EXAONETabularClassifier.from_pretrained(
     device="cuda:0",
     preset="base",
-    ensemble_count=8, seed=0,
-    adaptive_ensemble=False,   # keep the ensemble size fixed
+    ensemble_count=8, n_groups=2, seed=0,
     revision="main",           # use a tag or commit to pin the Hub revision
     max_vram_bytes=24 << 30,   # cap the GPU memory budget (see Out-of-memory below)
 )
@@ -322,9 +322,19 @@ You can also redirect the weights without touching code via the environment:
 <details>
 <summary><b>Advanced options for ensembles and checkpoints</b></summary>
 
-For a fixed Base ensemble, set `preset="base"` and `adaptive_ensemble=False`. Use a multiple
-of four for `ensemble_count` in classification and an even number in regression.
-For compatibility, `from_pretrained(ensemble_count=...)` without a preset uses one group.
+For Base, `ensemble_count` sets the total number of members and `n_groups` sets the number
+of equal groups. Each group uses power transforms, identity and robust scaling in a 1:1:2
+ratio, so `ensemble_count` must be a multiple of `4 * n_groups`. For example,
+`ensemble_count=24, n_groups=3` gives each group two power, two identity and four robust
+members. All groups share the same weights and use consecutive seeds starting at `seed`.
+Fast always uses a single robust member.
+
+By default, `fit` caches the context if host memory allows. Otherwise, the estimator
+recomputes it for each prediction request and keeps the full ensemble. Set `keep_context=False`
+to skip caching. With caching enabled, setting `adaptive_ensemble=True` lets Base reduce
+the number of members per group at fit time while keeping the group count fixed.
+For example, with two groups, Base tries 32, 16 and then 8 members in total. If the
+smallest configuration still exceeds the cache budget, it runs without caching.
 
 An explicit `weights` argument takes precedence over the environment variable, which in turn
 overrides the default Hub source. Pass a local file, a directory or a Hub repo ID.

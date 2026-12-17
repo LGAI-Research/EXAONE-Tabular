@@ -1,5 +1,6 @@
 """Public classifier and regressor initialization, validation, and prediction."""
 
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -51,30 +52,31 @@ def checkpoint(estimator, tmp_path, monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(estimator, "_load_network", staticmethod(lambda **kwargs: None))
 
-    def fake_predictor(weights, device, config):
-        return SimpleNamespace(config=config, device=device, paired=False)
-
-    def fake_pair(weights, device, config):
-        return SimpleNamespace(config=config, device=device, paired=True)
+    def fake_predictor(weights, device, config, *, n_groups=1):
+        return SimpleNamespace(config=config, device=device, n_groups=n_groups)
 
     monkeypatch.setattr(_estimator, "Predictor", fake_predictor)
-    monkeypatch.setattr(_estimator, "PairPredictor", fake_pair)
+    monkeypatch.setattr(_estimator, "EnsemblePredictor", fake_predictor)
     return path
 
 
 @pytest.mark.parametrize("estimator", [EXAONETabularClassifier, EXAONETabularRegressor])
 def test_pretrained_options(estimator, checkpoint, monkeypatch):
+    params = signature(estimator.from_pretrained).parameters
+    assert {key: param.default for key, param in params.items()} == estimator().get_params()
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     default_model = estimator.from_pretrained(checkpoint)
     assert default_model._predictor.device == torch.device("cuda:1")
-    assert default_model._predictor.paired
+    assert default_model.preset == "base" and default_model._predictor.n_groups == 2
     indexed = estimator.from_pretrained(checkpoint, device="cuda:0")
     assert indexed._predictor.device == torch.device("cuda:0")
     defaults = default_model._predictor.config
-    assert defaults.members == 32
+    assert defaults.members == 32 and defaults.column_cap == 500
     assert defaults.keep_context is True
-    assert defaults.adaptive_ensemble is True
-    assert estimator.from_pretrained(checkpoint, ensemble_count=8)._predictor.config.members == 8
+    assert defaults.adaptive_ensemble is False
+    explicit = estimator.from_pretrained(checkpoint, ensemble_count=8)
+    assert explicit.preset == "base" and explicit._predictor.n_groups == 2
+    assert explicit._predictor.config.members == 8
     for enabled in (False, True):
         model = estimator.from_pretrained(
             checkpoint, keep_context=enabled, adaptive_ensemble=enabled
@@ -87,26 +89,12 @@ def test_pretrained_options(estimator, checkpoint, monkeypatch):
         estimator.from_pretrained(checkpoint, adaptive_ensemble=1)
 
 
-@pytest.mark.parametrize(
-    "estimator, option, other",
-    [
-        (EXAONETabularClassifier, "classification_pair", "regression_pair"),
-        (EXAONETabularRegressor, "regression_pair", "classification_pair"),
-    ],
-)
-def test_pair_options(estimator, option, other, checkpoint):
-    pair = estimator.from_pretrained(checkpoint, ensemble_count=32, **{option: True})._predictor
-    assert pair.paired and pair.config.members == 32
-    assert pair.config.cap == 500
-    with pytest.raises(ValueError, match=other):
-        estimator.from_pretrained(checkpoint, **{other: True})
-    with pytest.raises(ValueError, match=option):
-        estimator.from_pretrained(checkpoint, **{option: 1})
-
-
 @pytest.mark.parametrize("estimator", [EXAONETabularClassifier, EXAONETabularRegressor])
-@pytest.mark.parametrize("preset", [None, "base", "fast"])
-def test_preset_initialization(estimator, preset, predictor, features, monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "params",
+    [{}, {"preset": "fast"}, {"preset": "base", "ensemble_count": 24, "n_groups": 3, "seed": 7}],
+)
+def test_preset_initialization(estimator, params, predictor, features, monkeypatch, tmp_path):
     task = estimator._task
     reg = task == "regression"
     labels = features[:, 0] if reg else np.arange(len(features)) % 3
@@ -117,9 +105,9 @@ def test_preset_initialization(estimator, preset, predictor, features, monkeypat
     monkeypatch.setattr(_estimator, "resolve_device", lambda device: torch.device("cpu"))
     bundle = predictor(reg).bundle
     with patch.object(estimator, "_load_network", return_value=bundle) as load:
-        model = estimator() if preset is None else estimator(preset=preset)
+        model = estimator(**params)
         assert model.device == "cuda"
-        assert model.preset == (preset or "base")
+        assert model.preset == params.get("preset", "base")
         assert not model.is_fitted
         load.assert_not_called()
         assert model.fit(features, labels) is model
@@ -130,7 +118,8 @@ def test_preset_initialization(estimator, preset, predictor, features, monkeypat
         model.fit(features, labels)
         np.testing.assert_array_equal(first, model.predict(features))
         load.assert_called_once()
-        other = estimator.from_pretrained(device="cuda:0", preset=preset)
+        other = estimator.from_pretrained(**params)
+        assert other.get_params() == model.get_params()
         assert load.call_count == 2
         assert not other.is_fitted
         other.fit(features, labels)
@@ -143,52 +132,61 @@ def test_preset_initialization(estimator, preset, predictor, features, monkeypat
 
     fitted = model._predictor
     assert fitted.config.cap == 500 and fitted.config.keep_context
-    if preset == "fast":
+    assert not fitted.config.adaptive_ensemble
+    if model.preset == "fast":
         assert isinstance(fitted, _estimator.Predictor)
-        assert fitted.config.members == 1 and not fitted.config.adaptive_ensemble
+        assert fitted.config.members == 1
         assert fitted.config.options == (2,)
     else:
-        assert isinstance(fitted, _estimator.PairPredictor)
-        assert fitted.config.members == 32 and fitted.config.adaptive_ensemble
-        assert [group.config.seed for group in fitted.groups] == [0, 1]
+        assert isinstance(fitted, _estimator.EnsemblePredictor)
+        assert fitted.config.members == params.get("ensemble_count", 32)
+        seeds = [group.config.seed for group in fitted.groups]
+        assert seeds == list(range(model.seed, model.seed + model.n_groups))
 
 
 @pytest.mark.parametrize("estimator", [EXAONETabularClassifier, EXAONETabularRegressor])
-def test_legacy_and_fold_settings(estimator, checkpoint):
-    for count in (1, 2, 8):
-        single = estimator.from_pretrained(checkpoint, ensemble_count=count)._predictor
-        assert not single.paired
-        assert single.config.options is None and single.config.members == count
-    for preset, count in (("base", 8), ("fast", 1)):
-        model = estimator.from_pretrained(
-            checkpoint,
-            preset=preset,
-            ensemble_count=count,
-            adaptive_ensemble=False,
-            keep_context=False,
-            seed=42,
-        )
-        config = model._predictor.config
-        assert config.members == count and config.seed == 42
-        assert not config.adaptive_ensemble and not config.keep_context
+@pytest.mark.parametrize("groups", [1, 2, 3, 4, 5, 8])
+def test_fixed_ensemble_settings(estimator, groups, checkpoint):
+    count = 4 * groups
+    model = estimator.from_pretrained(
+        checkpoint, ensemble_count=count, n_groups=groups, keep_context=False, seed=42
+    )
+    assert model._predictor.n_groups == groups
+    config = model._predictor.config
+    assert config.members == count and config.seed == 42
+    assert not config.adaptive_ensemble and not config.keep_context
+    fast = estimator.from_pretrained(checkpoint, preset="fast", n_groups=groups)
+    assert fast._predictor.n_groups == fast._predictor.config.members == 1
 
 
 @pytest.mark.parametrize("estimator", [EXAONETabularClassifier, EXAONETabularRegressor])
-def test_reject_invalid_preset_before_loading(estimator, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "kwargs,error",
+    [
+        ({"preset": None}, "preset"),
+        ({"preset": "unknown"}, "preset"),
+        ({"preset": "fast", "ensemble_count": 8}, "Fast"),
+        ({"preset": "fast", "adaptive_ensemble": True}, "Fast"),
+        ({"preset": "fast", "n_groups": 0}, "n_groups"),
+        ({"n_groups": False}, "n_groups"),
+        ({"n_groups": 1.0}, "n_groups"),
+        ({"n_groups": -1}, "n_groups"),
+        ({"n_groups": None}, "n_groups"),
+        ({"ensemble_count": True}, "members"),
+        ({"ensemble_count": 8.0}, "members"),
+        ({"ensemble_count": 0}, "members"),
+        ({"ensemble_count": 1}, "ensemble_count"),
+        ({"ensemble_count": 2}, "ensemble_count"),
+        ({"ensemble_count": 24, "n_groups": 4}, "ensemble_count"),
+        ({"device": "cpu"}, "CUDA"),
+    ],
+)
+def test_reject_invalid_options_before_loading(estimator, kwargs, error, monkeypatch):
     def unexpected_load(*args, **kwargs):
         pytest.fail("unexpected checkpoint access")
 
     monkeypatch.setattr(_estimator.loading, "prepare_checkpoint", unexpected_load)
-    with pytest.raises(ValueError, match="preset"):
-        estimator(preset="large").fit([[1], [2]], [0, 1])
-    with pytest.raises(ValueError, match="preset"):
-        estimator.from_pretrained(tmp_path, preset="unknown")
-    pair = f"{estimator._task}_pair"
-    for kwargs in ({"ensemble_count": 8}, {"adaptive_ensemble": True}, {pair: True}):
-        with pytest.raises(ValueError, match="Fast"):
-            estimator.from_pretrained(tmp_path, preset="fast", **kwargs)
-    for kwargs in ({"preset": "base", "ensemble_count": 1}, {pair: True, "ensemble_count": 1}):
-        with pytest.raises(ValueError, match="ensemble_count"):
-            estimator.from_pretrained(tmp_path, **kwargs)
-    with pytest.raises(ValueError, match="CUDA"):
-        estimator(device="cpu").fit([[1], [2]], [0, 1])
+    with pytest.raises(ValueError, match=error):
+        estimator(**kwargs).fit([[1], [2]], [0, 1])
+    with pytest.raises(ValueError, match=error):
+        estimator.from_pretrained(**kwargs)
